@@ -155,13 +155,9 @@ HEADERS_TB = $(wildcard main_tb/*.cuh) $(wildcard utilities/*.cuh) $(wildcard ut
 ###########################################################
 # executables
 ###########################################################
-all: gpumd nep gpumd_replica tb
+all: gpumd nep tb
 
-.PHONY: all gpumd_replica clean_replica clean pygpumd
-
-# Keep replica objects separate and share the selected compiler and architecture.
-gpumd_replica:
-	$(MAKE) -C main_replica CC="$(CC)" CUDA_ARCH="$(CUDA_ARCH)"
+.PHONY: all clean pygpumd
 
 gpumd: $(OBJ_GPUMD)
 	$(CC) $(LDFLAGS) $^ -o $@ $(LIBS)
@@ -271,10 +267,7 @@ endif
 ###########################################################
 # clean up
 ###########################################################
-clean_replica:
-	$(MAKE) -C main_replica clean
-
-clean: clean_replica
+clean:
 ifdef OS
 	del /s *.obj *.exp *.lib *.exe
 else
