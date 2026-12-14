@@ -22,6 +22,8 @@
 
 #include "error.cuh"
 #include "gpu_macro.cuh"
+#include <algorithm>
+#include <limits>
 
 // Define the CUDA fill kernel only when compiling with nvcc.
 // When compiled by g++/clang++ (no __CUDACC__), gpu_fill is never
@@ -30,7 +32,7 @@
 namespace
 {
 template <typename T>
-__global__ void gpu_fill(const size_t size, const T value, T* data)
+__global__ void gpu_fill(const int size, const T value, T* data)
 {
   const int i = blockDim.x * blockIdx.x + threadIdx.x;
   if (i < size)
@@ -39,235 +41,181 @@ __global__ void gpu_fill(const size_t size, const T value, T* data)
 } // anonymous namespace
 #endif // __CUDACC__
 
-enum class Memory_Type {
-  global = 0, // global memory, also called (linear) device memory
-  managed     // managed memory, also called unified memory
-};
-
 template <typename T>
 class GPU_Vector
 {
 public:
-  // default constructor
-  GPU_Vector()
+  GPU_Vector() = default;
+
+  GPU_Vector(const size_t size) { resize(size); }
+
+  GPU_Vector(const size_t size, const T value) { resize(size, value); }
+
+  ~GPU_Vector() { clear(); }
+
+  GPU_Vector(const GPU_Vector&) = delete;
+  GPU_Vector& operator=(const GPU_Vector&) = delete;
+
+  GPU_Vector(GPU_Vector&& other) noexcept : size_(other.size_), data_(other.data_)
   {
-    size_ = 0;
-    memory_ = 0;
-    memory_type_ = Memory_Type::global;
-    allocated_ = false;
+    other.size_ = 0;
+    other.data_ = nullptr;
   }
 
-  // only allocate memory
-  GPU_Vector(const size_t size, const Memory_Type memory_type = Memory_Type::global)
+  GPU_Vector& operator=(GPU_Vector&& other) noexcept
   {
-    allocated_ = false;
-    resize(size, memory_type);
+    if (this != &other) {
+      clear();
+      size_ = other.size_;
+      data_ = other.data_;
+      other.size_ = 0;
+      other.data_ = nullptr;
+    }
+    return *this;
   }
 
-  // allocate memory and initialize
-  GPU_Vector(const size_t size, const T value, const Memory_Type memory_type = Memory_Type::global)
+  void resize(const size_t size)
   {
-    allocated_ = false;
-    resize(size, value, memory_type);
-  }
-
-  // deallocate memory
-  ~GPU_Vector()
-  {
-    if (allocated_) {
-      CHECK(gpuFree(data_));
-      allocated_ = false;
+    if (size > std::numeric_limits<size_t>::max() / sizeof(T)) {
+      PRINT_INPUT_ERROR("GPU_Vector allocation size overflow.");
+    }
+    clear();
+    if (size > 0) {
+      CHECK(gpuMalloc((void**)&data_, size * sizeof(T)));
+      size_ = size;
     }
   }
 
-  // only allocate memory
-  void resize(const size_t size, const Memory_Type memory_type = Memory_Type::global)
+  void resize(const size_t size, const T value)
   {
-    size_ = size;
-    memory_ = size_ * sizeof(T);
-    memory_type_ = memory_type;
-    if (allocated_) {
-      CHECK(gpuFree(data_));
-      allocated_ = false;
-    }
-    if (memory_type_ == Memory_Type::global) {
-      CHECK(gpuMalloc((void**)&data_, memory_));
-      allocated_ = true;
-    } else {
-      CHECK(gpuMallocManaged((void**)&data_, memory_));
-      allocated_ = true;
-    }
-  }
-
-  // allocate memory and initialize
-  void resize(const size_t size, const T value, const Memory_Type memory_type = Memory_Type::global)
-  {
-    size_ = size;
-    memory_ = size_ * sizeof(T);
-    memory_type_ = memory_type;
-    if (allocated_) {
-      CHECK(gpuFree(data_));
-      allocated_ = false;
-    }
-    if (memory_type == Memory_Type::global) {
-      CHECK(gpuMalloc((void**)&data_, memory_));
-      allocated_ = true;
-    } else {
-      CHECK(gpuMallocManaged((void**)&data_, memory_));
-      allocated_ = true;
-    }
+    resize(size);
     fill(value);
   }
 
-  // copy data from host with the default size
-  void copy_from_host(const T* h_data)
-  {
-    CHECK(gpuMemcpy(data_, h_data, memory_, gpuMemcpyHostToDevice));
-  }
+  void copy_from_host(const T* h_data) { copy_from_host(h_data, size_, 0); }
 
-  // copy data from host with a given size
-  void copy_from_host(const T* h_data, const size_t size)
-  {
-    const size_t memory = sizeof(T) * size;
-    CHECK(gpuMemcpy(data_, h_data, memory, gpuMemcpyHostToDevice));
-  }
+  void copy_from_host(const T* h_data, const size_t size) { copy_from_host(h_data, size, 0); }
 
-  // copy data from host with a given size and a gpu offset
-  void copy_from_host(const T* h_data, const size_t size, const int offset)
+  void copy_from_host(const T* h_data, const size_t size, const size_t offset)
   {
-    const size_t memory = sizeof(T) * size;
-    CHECK(gpuMemcpy(data_ + offset, h_data, memory, gpuMemcpyHostToDevice));
+    if (valid_copy(h_data, size, offset))
+      CHECK(gpuMemcpy(data_ + offset, h_data, size * sizeof(T), gpuMemcpyHostToDevice));
   }
 
   // Page-locked host memory is required for overlap with device work.
   void copy_from_host_async(const T* h_data, const gpuStream_t stream)
   {
-    CHECK(gpuMemcpyAsync(data_, h_data, memory_, gpuMemcpyHostToDevice, stream));
+    copy_from_host_async(h_data, size_, stream);
   }
 
   void copy_from_host_async(const T* h_data, const size_t size, const gpuStream_t stream)
   {
-    CHECK(gpuMemcpyAsync(data_, h_data, sizeof(T) * size, gpuMemcpyHostToDevice, stream));
+    if (valid_copy(h_data, size))
+      CHECK(gpuMemcpyAsync(data_, h_data, size * sizeof(T), gpuMemcpyHostToDevice, stream));
   }
 
-  // copy data from device with the default size
-  void copy_from_device(const T* d_data)
-  {
-    CHECK(gpuMemcpy(data_, d_data, memory_, gpuMemcpyDeviceToDevice));
-  }
+  void copy_from_device(const T* d_data) { copy_from_device(d_data, size_); }
 
-  // copy data from device with a given size
   void copy_from_device(const T* d_data, const size_t size)
   {
-    const size_t memory = sizeof(T) * size;
-    CHECK(gpuMemcpy(data_, d_data, memory, gpuMemcpyDeviceToDevice));
+    if (valid_copy(d_data, size))
+      CHECK(gpuMemcpy(data_, d_data, size * sizeof(T), gpuMemcpyDeviceToDevice));
   }
 
-  // asynchronously copy data from device using a given stream
   void copy_from_device_async(const T* d_data, const gpuStream_t stream)
   {
-    CHECK(gpuMemcpyAsync(data_, d_data, memory_, gpuMemcpyDeviceToDevice, stream));
+    if (valid_copy(d_data, size_))
+      CHECK(gpuMemcpyAsync(data_, d_data, size_ * sizeof(T), gpuMemcpyDeviceToDevice, stream));
   }
 
-  // copy data to host with the default size
-  void copy_to_host(T* h_data)
-  {
-    CHECK(gpuMemcpy(h_data, data_, memory_, gpuMemcpyDeviceToHost));
-  }
+  void copy_to_host(T* h_data) { copy_to_host(h_data, size_, 0); }
 
-  // copy data to host with a given size
-  void copy_to_host(T* h_data, const size_t size)
-  {
-    const size_t memory = sizeof(T) * size;
-    CHECK(gpuMemcpy(h_data, data_, memory, gpuMemcpyDeviceToHost));
-  }
+  void copy_to_host(T* h_data, const size_t size) { copy_to_host(h_data, size, 0); }
 
-  // copy data to host with a given size and a gpu offset
-  void copy_to_host(T* h_data, const size_t size, const int offset)
+  void copy_to_host(T* h_data, const size_t size, const size_t offset)
   {
-    const size_t memory = sizeof(T) * size;
-    CHECK(gpuMemcpy(h_data, data_ + offset, memory, gpuMemcpyDeviceToHost));
+    if (valid_copy(h_data, size, offset))
+      CHECK(gpuMemcpy(h_data, data_ + offset, size * sizeof(T), gpuMemcpyDeviceToHost));
   }
 
   // Page-locked host memory is required for overlap with device work.
   void copy_to_host_async(T* h_data, const gpuStream_t stream)
   {
-    CHECK(gpuMemcpyAsync(h_data, data_, memory_, gpuMemcpyDeviceToHost, stream));
+    copy_to_host_async(h_data, size_, stream);
   }
 
   void copy_to_host_async(T* h_data, const size_t size, const gpuStream_t stream)
   {
-    CHECK(gpuMemcpyAsync(h_data, data_, sizeof(T) * size, gpuMemcpyDeviceToHost, stream));
+    if (valid_copy(h_data, size))
+      CHECK(gpuMemcpyAsync(h_data, data_, size * sizeof(T), gpuMemcpyDeviceToHost, stream));
   }
 
-  // copy data to device with the default size
-  void copy_to_device(T* d_data)
-  {
-    CHECK(gpuMemcpy(d_data, data_, memory_, gpuMemcpyDeviceToDevice));
-  }
+  void copy_to_device(T* d_data) { copy_to_device(d_data, size_); }
 
-  // copy data to device with a given size
   void copy_to_device(T* d_data, const size_t size)
   {
-    const size_t memory = sizeof(T) * size;
-    CHECK(gpuMemcpy(d_data, data_, memory, gpuMemcpyDeviceToDevice));
+    if (valid_copy(d_data, size))
+      CHECK(gpuMemcpy(d_data, data_, size * sizeof(T), gpuMemcpyDeviceToDevice));
   }
 
-  // asynchronously copy data to device using a given stream
   void copy_to_device_async(T* d_data, const gpuStream_t stream)
   {
-    CHECK(gpuMemcpyAsync(d_data, data_, memory_, gpuMemcpyDeviceToDevice, stream));
+    if (valid_copy(d_data, size_))
+      CHECK(gpuMemcpyAsync(d_data, data_, size_ * sizeof(T), gpuMemcpyDeviceToDevice, stream));
   }
 
-  // give "value" to each element
-  void fill(const T value)
-  {
-    if (memory_type_ == Memory_Type::global) {
-#ifdef __CUDACC__
-      const int block_size = 128;
-      const int grid_size = (size_ + block_size - 1) / block_size;
-      gpu_fill<<<grid_size, block_size>>>(size_, value, data_);
-      GPU_CHECK_KERNEL
-#else
-      // Host compiler: nothing to do for global memory (only used when
-      // GPU_Vector is instantiated by nvcc; host code uses managed memory).
-      (void)value; // suppress unused-parameter warning
-#endif
-    } else // managed (or unified) memory
-    {
-      for (int i = 0; i < size_; ++i)
-        data_[i] = value;
-    }
-  }
+  void fill(const T value) { fill_async(value, gpuStream_t{}); }
 
-  // asynchronously give "value" to each element using a given stream
   void fill_async(const T value, const gpuStream_t stream)
   {
 #ifdef __CUDACC__
-    if (size_ == 0)
-      return;
     const int block_size = 128;
-    const int grid_size = (size_ + block_size - 1) / block_size;
-    gpu_fill<<<grid_size, block_size, 0, stream>>>(size_, value, data_);
-    GPU_CHECK_KERNEL
+    const size_t max_size = std::numeric_limits<int>::max();
+    for (size_t offset = 0; offset < size_;) {
+      const size_t count = std::min(size_ - offset, max_size);
+      const int n = static_cast<int>(count);
+      const int grid_size = (n - 1) / block_size + 1;
+      gpu_fill<<<grid_size, block_size, 0, stream>>>(n, value, data_ + offset);
+      GPU_CHECK_KERNEL
+      offset += count;
+    }
 #else
-    (void)value;
-    (void)stream;
+    // Host compiler: nothing to do for device memory (only used when
+    // GPU_Vector is instantiated by nvcc; host code uses managed memory).
+    (void)value;  // suppress unused-parameter warning
+    (void)stream; // suppress unused-parameter warning
 #endif
   }
 
-  // the [] operator
-  T& operator[](int index) { return data_[index]; }
-
-  // some getters
   size_t size() const { return size_; }
   T const* data() const { return data_; }
   T* data() { return data_; }
 
 private:
-  bool allocated_;          // true for allocated memory
-  size_t size_;             // number of elements
-  size_t memory_;           // memory in bytes
-  Memory_Type memory_type_; // global or unified memory
-  T* data_;                 // data pointer
+  size_t size_ = 0;
+  T* data_ = nullptr;
+
+  void clear()
+  {
+    if (data_ != nullptr) {
+      CHECK(gpuFree(data_));
+      data_ = nullptr;
+    }
+    size_ = 0;
+  }
+
+  // Only the range within this vector is known. The caller owns the external
+  // buffer and is responsible for its extent, lifetime and stream ordering.
+  bool valid_copy(const T* ptr, const size_t size, const size_t offset = 0) const
+  {
+    if (offset > size_ || size > size_ - offset) {
+      PRINT_INPUT_ERROR("GPU_Vector copy range exceeds vector size.");
+    }
+    if (size == 0)
+      return false;
+    if (ptr == nullptr) {
+      PRINT_INPUT_ERROR("GPU_Vector copy has a null external pointer.");
+    }
+    return true;
+  }
 };

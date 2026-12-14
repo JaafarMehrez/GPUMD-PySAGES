@@ -20,9 +20,6 @@
 
 #pragma once
 
-class Force;
-class Integrate;
-class Measure;
 class RunInput;
 
 #include "force/force.cuh"
@@ -57,17 +54,17 @@ public:
   // after all force computations and before integrate.compute2().
   std::function<void(int)> step_callback;
 
-  // GPU buffer for external bias forces (N*3).  If non-empty, its
-  // contents are added to atom.force_per_atom every step.
+  // GPU buffer for external bias forces (N*3). If non-empty, its contents
+  // are added to atom_.force_per_atom every step.
   GPU_Vector<double> external_bias_per_atom;
   // ------------------------------------------
 
   // Accessors for the Python wrapper
-  Atom& get_atom() { return atom; }
-  const Atom& get_atom() const { return atom; }
-  Box& get_box() { return box; }
-  const Box& get_box() const { return box; }
-  double get_time_step() const { return time_step; }
+  Atom& get_atom() { return atom_; }
+  const Atom& get_atom() const { return atom_; }
+  Box& get_box() { return box_; }
+  const Box& get_box() const { return box_; }
+  double get_time_step() const { return time_step_; }
   int get_number_of_steps() const { return number_of_steps_; }
   void set_number_of_steps(int n) { number_of_steps_ = n; }
 
@@ -79,14 +76,13 @@ private:
   void execute_run_in(const RunInput& run_input);
   void perform_a_run(const int number_of_steps);
   void compute_force();
-  void parse_one_keyword(
-    const std::vector<std::string>& tokens, const RunInput& run_input);
+  void parse_one_keyword(const std::vector<std::string>& tokens, const RunInput& run_input);
 
-  // keyword parsing functions
   void parse_velocity(const std::vector<std::string>& tokens);
+  void parse_velocity_ramp(const std::vector<std::string>& tokens);
   void parse_change_box(const std::vector<std::string>& tokens);
-  void parse_correct_velocity(
-    const std::vector<std::string>& tokens, const std::vector<Group>& group);
+  void
+  parse_correct_velocity(const std::vector<std::string>& tokens, const std::vector<Group>& group);
   void parse_time_step(const std::vector<std::string>& tokens);
   void parse_run(const std::vector<std::string>& tokens);
 
@@ -95,23 +91,22 @@ private:
   int number_of_steps_ = 0; // number of steps requested by the Python wrapper
 #endif
 
-  int number_of_types; // number of atom types
-  int has_velocity_in_xyz = 0;
-  bool has_seen_dftd3_command = false;
-  bool has_seen_kspace_command = false;
+  int has_velocity_in_xyz_ = 0;
+  bool has_seen_dftd3_command_ = false;
+  bool has_seen_kspace_command_ = false;
   bool has_replicate_ = false;
   int replicate_size_[3] = {1, 1, 1};
   std::string first_potential_filename_;
-  double global_time = 0.0; // run time of entire simulation (fs)
-  double time_step = 1.0 / TIME_UNIT_CONVERSION;
-  double max_distance_per_step = -1.0;
-  Atom atom;
-  GPU_Vector<double> thermo; // some thermodynamic quantities
-  Velocity velocity;
-  Box box;
-  std::vector<Group> group;
+  double global_time_ = 0.0; // run time of entire simulation (fs)
+  double time_step_ = 1.0 / TIME_UNIT_CONVERSION;
+  double max_distance_per_step_ = -1.0;
+  Atom atom_;
+  GPU_Vector<double> thermo_; // some thermodynamic quantities
+  Velocity velocity_;
+  Box box_;
+  std::vector<Group> group_;
 
-  Force force;
-  Integrate integrate;
-  Measure measure;
+  Force force_;
+  Integrate integrate_;
+  Measure measure_;
 };
